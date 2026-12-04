@@ -3,14 +3,16 @@
  *
  * 入站：Telegram 文字 → 投进目标 pi 会话（等同你在键盘上敲，`pi.sendUserMessage()`）。
  * 出站：这一轮结束（agent_settled）后，把该轮的助手文本按 3900 字符分片回推。
- *        在终端里自己敲的那一轮，agent_settled 时也会回推（`/tg echo off` 可关）。
+ *        在终端里自己敲的那一轮，agent_settled 时也会回推（`/pitg echo off` 可关）。
+ * 开关：Telegram 或终端里 `/pitg off` 关掉注入与回推，`/pitg on` 打开；关闭期间仍保持长轮询，
+ *        否则手机上就再也开不回来了。
  *
  * 多窗口：机器上同时开多个 pi，只有一个窗口轮询 Telegram（抢 127.0.0.1 上的一个端口），
  * 其余窗口是 standby，靠文件握手接力：
  *   <sid>.alive    每个窗口的在线登记（含 pid，选目标时校验进程还活着）
  *   <sid>.req      poller 写给目标窗口的投递请求，目标窗口读完即删 = 投递成功
  *   <sid>.settled  目标窗口写完这一轮，把助手文本交回给 poller
- * 谁当目标：默认最近活跃的窗口，Telegram 里 `/tg use <序号>` 可固定。
+ * 谁当目标：回复哪条消息就回哪个会话，否则最近通讯过的那个；`/pitg use <序号>` 可固定。
  * poller 窗口关掉后，standby 每 5 秒重试，接任时先丢掉关闭期间积压的旧消息。
  *
  * 配置：~/.pi/agent/notify.json（仓库外）
@@ -51,7 +53,7 @@ const RETRY_MS = 5_000; // 取消息失败后的重试间隔
 const CONFLICT_RETRY_MS = 30_000; // 409 = 别的进程在抢同一个 bot，别急着再抢
 
 type TgCfg = { token: string; chatId: string; proxy?: string };
-type State = { offset: number; echo: boolean; pinned: string | null; lastSid: string | null };
+type State = { offset: number; echo: boolean; enabled: boolean; pinned: string | null; lastSid: string | null };
 type Presence = {
 	sid: string;
 	pid: number;
@@ -143,6 +145,7 @@ function loadState(): State {
 	return {
 		offset: Number(raw?.offset) || 0,
 		echo: raw?.echo !== false,
+		enabled: raw?.enabled !== false,
 		pinned: typeof raw?.pinned === "string" && raw.pinned ? raw.pinned : null,
 		lastSid: typeof raw?.lastSid === "string" && raw.lastSid ? raw.lastSid : null,
 	};
@@ -156,16 +159,16 @@ function patchState(patch: Partial<State>): void {
 /** curl 认 HTTPS_PROXY / 系统代理（还要显式 -x），Node 的 fetch 不认；所以直接借 curl 发请求。 */
 function curl(url: string, maxTime: number, proxy: string | undefined, body?: string): Promise<string | null> {
 	return new Promise((resolve) => {
-		const args = ["-s", "--max-time", String(maxTime)];
+		const args = ["-sS", "--max-time", String(maxTime)]; // -S：把 curl 自己的错误也吐出来，便于排障
 		if (proxy) args.push("-x", proxy);
 		if (body !== undefined) {
 			args.push("-X", "POST", "-H", "Content-Type: application/x-www-form-urlencoded", "--data-binary", "@-");
 		}
 		args.push(url);
-		const child = execFile("curl", args, { windowsHide: true, timeout: (maxTime + 10) * 1000 }, (error, stdout) => {
+		const child = execFile("curl", args, { windowsHide: true, timeout: (maxTime + 10) * 1000 }, (error, stdout, stderr) => {
 			activeChild = null;
 			if (error && !stdout) {
-				log(`curl 调用失败（${maxTime}s 上限）：${errText(error)}`);
+				log(`curl 调用失败（${maxTime}s 上限）：${errText(error)}${stderr ? ` / ${String(stderr).trim().slice(0, 200)}` : ""}`);
 				return resolve(null);
 			}
 			resolve(stdout || null);
@@ -366,7 +369,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
 		const routing = pinned ? `固定 [${labelOf(pinned)}]` : last ? `最近通讯 [${labelOf(last)}]` : "最近活跃";
 		return [
 			`poller=${lock ? "本窗口" : "其他窗口"}`,
-			`echo=${state.echo ? "on" : "off"} 不加回复时的目标=${routing}`,
+			`开关=${state.enabled ? "on" : "off"} echo=${state.echo ? "on" : "off"} 不加回复时的目标=${routing}`,
 			"在线会话（手机上的头部）：",
 			...rows,
 			"提示：在 Telegram 里「回复」某条消息，就发回那个头部对应的会话。",
@@ -535,12 +538,17 @@ export default function piTelegram(pi: ExtensionAPI): void {
 	}
 
 	async function deliverFromTelegram(cfg: TgCfg, text: string, replyHeader: string | null): Promise<void> {
+		const state = loadState();
+		if (!state.enabled) {
+			log(`桥已关闭，丢弃消息：${preview(text)}`);
+			await sendText(cfg, "桥已关闭，这条没有投递。发 /pitg on 开启。");
+			return;
+		}
 		const sessions = readSessions();
 		if (sessions.length === 0) {
 			await sendText(cfg, "找不到正在运行的 pi 会话：扩展没加载，或者窗口都关了。");
 			return;
 		}
-		const state = loadState();
 		// “回复某条消息”是明确指定；没回复就固定目标 > 最近通讯过的那一个 > 最近活跃
 		let target: Presence | null;
 		if (replyHeader) {
@@ -549,7 +557,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
 				log(`回复的头部 [${replyHeader}] 没有对应在线会话`);
 				await sendText(
 					cfg,
-					`找不到会话 [${replyHeader}]：它可能已经关了，或者名字改过了。不点“回复”直接发，会走最近通讯的那个（/tg 看列表）。`,
+					`找不到会话 [${replyHeader}]：它可能已经关了，或者名字改过了。不点“回复”直接发，会走最近通讯的那个（/pitg 看列表）。`,
 				);
 				return;
 			}
@@ -604,11 +612,23 @@ export default function piTelegram(pi: ExtensionAPI): void {
 		const state = loadState();
 		const head = text.split(/\s+/)[0] ?? "";
 		const rest = text.slice(head.length).trim();
-		if (head !== "/tg") {
+		if (head !== "/pitg") {
 			await sendText(cfg, "指令请直接在终端里输入；这里只转发普通文字消息。");
 			return;
 		}
 		const sessions = readSessions();
+		if (rest === "on" || rest === "off") {
+			const enabled = rest === "on";
+			patchState({ enabled });
+			log(`桥已${enabled ? "开启" : "关闭"}`);
+			await sendText(
+				cfg,
+				enabled
+					? "已开启：Telegram 消息会投进 pi，回复也会推回来。"
+					: "已关闭：消息不再投进 pi，也不回推（仍保持轮询，发 /pitg on 可开回来）。",
+			);
+			return;
+		}
 		if (rest === "auto") {
 			patchState({ pinned: null });
 			await sendText(cfg, "目标改为自动：不加回复时，走最近通讯过的会话。");
@@ -625,8 +645,9 @@ export default function piTelegram(pi: ExtensionAPI): void {
 			return;
 		}
 		if (rest === "echo on" || rest === "echo off") {
-			patchState({ echo: rest === "echo on" });
-			await sendText(cfg, `终端输入的轮次回推：${state.echo ? "开" : "关"}`);
+			const echo = rest === "echo on";
+			patchState({ echo });
+			await sendText(cfg, `终端输入的轮次回推：${echo ? "开" : "关"}`);
 			return;
 		}
 		await sendText(cfg, statusText(state, sessions));
@@ -775,7 +796,7 @@ export default function piTelegram(pi: ExtensionAPI): void {
 			return;
 		}
 		const state = loadState();
-		if (!state.echo || !text) return;
+		if (!state.enabled || !state.echo || !text) return;
 		const cfg = loadCfg();
 		if (!cfg) return;
 		// 终端里自己敲的那一轮：直接回推，不经过 poller；这个窗口就是“最近通讯”的
@@ -794,8 +815,8 @@ export default function piTelegram(pi: ExtensionAPI): void {
 		pollerPromise = null;
 	});
 
-	pi.registerCommand("tg", {
-		description: "pi-telegram 状态：/tg",
+	pi.registerCommand("pitg", {
+		description: "pi-telegram 状态：/pitg",
 		handler: async (_args, ctx) => {
 			const state = loadState();
 			const lines = [statusText(state, readSessions()), `日志：${LOG_FILE}`];

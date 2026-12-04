@@ -2,7 +2,7 @@
  * 协议自检（不调模型）：
  *   1. poller 按 presence 选目标（最近活跃），把 .req 写给目标窗口
  *   2. 目标窗口消费 .req、写回 10000 字 .settled -> 校验分片 3900/3900/2207
- *   3. Telegram 里的 /tg 指令 -> 返回在线会话列表
+ *   3. Telegram 里的 /pitg 指令 -> 返回在线会话列表
  *
  * 跑法：node test/protocol.cjs
  */
@@ -73,12 +73,12 @@ async function main() {
 
 		// /tg 指令
 		fs.writeFileSync(sandbox.sentFile, "");
-		enqueue(sandbox, "/tg");
-		await waitFor(() => sentLines(sandbox).length >= 1, 20_000, "/tg 回复");
+		enqueue(sandbox, "/pitg");
+		await waitFor(() => sentLines(sandbox).length >= 1, 20_000, "/pitg 回复");
 		const status = sentLines(sandbox).join("\n");
-		console.log("--- /tg 回复 ---\n" + status.replace(/\\n/g, "\n"));
-		if (!status.includes("在线会话")) failures.push("/tg 回复里没有会话列表");
-		if (!status.includes(FAKE)) failures.push("/tg 回复里没有列出假窗口");
+		console.log("--- /pitg 回复 ---\n" + status.replace(/\\n/g, "\n"));
+		if (!status.includes("在线会话")) failures.push("/pitg 回复里没有会话列表");
+		if (!status.includes(FAKE)) failures.push("/pitg 回复里没有列出假窗口");
 
 		fs.writeFileSync(path.join(sandbox.sentFile), "");
 		enqueue(sandbox, "退出用的占位"); // 保证有在途长轮询时退出

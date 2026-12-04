@@ -4,6 +4,7 @@
  *   2. 不带“回复”的消息 -> 走最近通讯过的会话（首次是最近活跃的）
  *   3. 带“回复”的消息 -> 投给被回复消息头部那个会话
  *   4. 回复的头部找不到在线会话 -> 明确报错，不乱投
+ *   5. /pitg off 后不再投递，/pitg on 恢复
  *
  * 跑法：node test/routing.cjs
  */
@@ -96,6 +97,27 @@ async function main() {
 
 		// 5. 回复一个不存在的头部 -> 明确报错、不投递
 		await expectNoRequest("第五条", { reply_to_message: { text: "[ghost] 早就没了" } }, "找不到会话");
+
+		// 6. /pitg off -> 不再投递
+		fs.writeFileSync(sandbox.sentFile, "");
+		enqueue(sandbox, "/pitg off");
+		await waitFor(() => sentLines(sandbox).some((line) => line.includes("不再投进 pi")), 20_000, "off 回执");
+		fs.writeFileSync(sandbox.sentFile, "");
+		enqueue(sandbox, "关闭期间发的一条");
+		await waitFor(() => sentLines(sandbox).some((line) => line.includes("这条没有投递")), 20_000, "关闭提示");
+		await wait(800);
+		for (const who of [WITH_NAME, NO_NAME]) {
+			if (fs.existsSync(reqFile(who.sid))) failures.push("/pitg off 期间仍然投递了");
+		}
+		if (!logLines(sandbox).some((line) => line.includes("桥已关闭，丢弃消息"))) {
+			failures.push("/pitg off 期间没有留下丢弃日志");
+		}
+
+		// 7. /pitg on -> 恢复，直发仍走最近通讯的 alpha
+		fs.writeFileSync(sandbox.sentFile, "");
+		enqueue(sandbox, "/pitg on");
+		await waitFor(() => sentLines(sandbox).some((line) => line.includes("已开启")), 20_000, "on 回执");
+		await expectDeliveredTo(WITH_NAME, "开回来后的第一条", undefined, "alpha");
 
 		await stopAll([pi]);
 		console.log(`退出耗时 ${pi.__exitMs}ms`);
