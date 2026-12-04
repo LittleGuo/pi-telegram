@@ -1,89 +1,125 @@
-# pi-telegram-tui-bridge
+# pi-telegram
 
-用 Telegram 跟**正在开着的 pi TUI 会话**聊天。消息投进 TUI（等同你在窗口里敲回车），回答从会话 jsonl 抽出来发回 Telegram。
+用 Telegram 跟**正在开着的 pi 会话**双向对话。一个扩展文件，没有 Python、没有后台常驻进程、没有计划任务。
 
-没有无头 session，也不额外调模型：桥只做「Telegram 长轮询 ↔ 文件握手 ↔ `pi.sendUserMessage()`」，token 消耗跟你直接在键盘上说话**完全一样**。
+- **入站**：Telegram 里发的文字投进目标 pi 会话（等同你在键盘上敲，走 `pi.sendUserMessage()`）。
+- **出站**：这一轮结束（`agent_settled`）后，把该轮助手文本按 3900 字符分片回推；在终端里自己敲的轮次也会回推（`/tg echo off` 可关）。
+- **多窗口**：机器上开多个 pi，只有**一个**窗口轮询 Telegram，其余是 standby；poller 关掉后 standby 自动接任。
+
+## 目标 / 非目标 / 验收标准
+
+**目标**：`pi install` 一个包就能双向对话；多窗口不乱投；每一步都有明确反馈；pi 退出、扩展崩溃都不拖累对话。
+
+**非目标**（明确不做）：图片 / 文件 / 编辑消息 / 群组；跨机器的会话同步；用 keep-alive 连接池替掉 curl；从会话 jsonl 抽"部分文本"的超时降级。
+
+**验收标准（都有对应实测）**
+
+| # | 断言 | 证据 |
+|---|---|---|
+| 1 | 端到端：收到消息 → 注入 → 本轮结束 → 回推 | 假 Telegram + 真 pi，回复 `pong` 到位 |
+| 2 | 分片：10000 字回推切成 3900 / 3900 / 2207 | `node test/protocol.cjs` |
+| 3 | 多实例：只有一个 poller，standby 只记一行日志 | `node test/protocol.cjs`、手工双开 |
+| 4 | poller 退出后 standby ≤5 秒接任 | 手工双开 + `SIGKILL` poller |
+| 5 | 退出不拖慢 pi：有在途长轮询时 <100ms 退出 | 实测 18–82ms；`test/protocol.cjs` 断言 <500ms |
+| 6 | 陈旧积压（>10 分钟）启动时丢弃、不注入 | `node test/guards.cjs` |
+| 7 | 非 owner chat 忽略；缺 `notify.json` 只记日志、不抢轮询、不崩 | `node test/guards.cjs` |
 
 ## 组成
 
 | 文件 | 作用 |
 |---|---|
-| `pi-telegram-tui-bridge.ts` | pi 扩展。监听 `%TEMP%\pi-telegram-tui-bridge\<sid>.req`，调 `pi.sendUserMessage()` 投递；`agent_settled` 时写 `<sid>.settled`；在 `<sid>.alive` / `current.json` 里登记在线会话 |
-| `package.json` | pi 包声明：`pi.extensions` 指向上面的 `.ts`。装了它就不需要往 `~\.pi\agent\extensions\` 复制副本 |
-| `telegram-tui-bridge.py` | 后台进程。Telegram 长轮询 → 选目标 TUI 会话 → 写 `.req` → 等 `.settled` → 从 jsonl 抽本轮 assistant 文本 → 分片发回 |
-| `ensure-bridge.ps1` | 看门狗：桥不在就拉起（可挂计划任务，5 分钟一次） |
-| `install.ps1` | 一键：`pi install <本目录>` 登记包 + 检查 `notify.json` + 重启桥 |
-| `notify.example.json` | 配置样板：token / proxy / chatId |
+| `pi-telegram.ts` | 全部逻辑：轮询、单实例选举、会话登记、文件握手、分片回推、`/tg` 指令 |
+| `package.json` | pi 包声明，`pi.extensions` 指向 `pi-telegram.ts`，装了就从这个目录加载（不复制副本） |
+| `notify.example.json` | 配置样板：token / chatId / proxy |
+| `test/` | 自检脚本（假 Telegram + 隔离目录，不碰真 Telegram、不调模型） |
 
-运行时产物（日志、offset、pid）写在 `~\.pi\agent\`，不进仓库：
+运行期状态都在 `%USERPROFILE%\.pi\agent\` 和 `%TEMP%\pi-telegram-bridge\`，不进仓库：
 
-- `telegram-tui-bridge.log` / `-watchdog.log`
-- `telegram-tui-bridge-state.json`（只存 Telegram `offset`）
-- `telegram-tui-bridge.pid`
-- `notify.json`（含 bot token，**别提交**）
+- `pi-telegram.log`（1MB 自动清空）
+- `pi-telegram-state.json`（offset / echo / 固定的目标会话）
+- `%TEMP%\pi-telegram-bridge\<sid>.alive|.req|.settled`（跨窗口握手文件）
 
 ## 安装（新机器）
 
-1. 依赖：Windows、Python 3（`pythonw.exe` 在 PATH 里即可，不要求装在固定路径）、pi、一个 Telegram bot（`@BotFather`）。
-2. `git clone` 本仓库，随便放哪都行（脚本全部相对自身路径）。
-3. 建配置：把 `notify.example.json` 复制成 `%USERPROFILE%\.pi\agent\notify.json`，填三项——
-   - `token`：BotFather 给的
-   - `chatId`：你自己的 telegram id
-   - `proxy`：需要代理才填（如 `http://127.0.0.1:7897`），直连留 `""`
-   缺这个文件 `install.ps1` 会直接报错退出，因为桥在 pythonw 里崩了你看不见。
-4. 登记成 pi 包：在仓库目录里跑 `pi install .`。
-   - 扩展由 pi 直接从这个目录加载（本地包不复制），改完 `git pull` 或改文件后只需 `/reload`。
-   - 不想装后台依赖、只要扩展的话，`pi install git:github.com/LittleGuo/pi-telegram` 也行。
-   - 已装过旧版（`~\.pi\agent\extensions\pi-telegram-tui-bridge.ts` 有副本）记得把副本删掉，否则扩展会被加载两次、同一条消息投递两遍。
-5. 跑 `pwsh -File install.ps1`（检查配置 + 重启桥；它会顺手再跑一次幂等的 `pi install`）。
-6. 在 pi TUI 里执行 `/reload`（不用关会话）。
-7. 验证：给 bot 发一条消息，日志应出现 `目标会话 sid=…` → `投递方式 mode=…` → `已回复`。
+1. 依赖：Windows、Node（pi 自带要求）、一个 Telegram bot（`@BotFather` 建，拿 token）、你的 chat id。
+2. 仓库放哪都行，在仓库目录里：
 
-可选：把 `ensure-bridge.ps1` 挂成计划任务（5 分钟一次），桥挂了会自动拉起。
+   ```powershell
+   pi install .
+   ```
 
-### 更新
+   扩展直接从本目录加载，改完 `git pull` 后 pi 里 `/reload` 即可。
+3. 配置 `%USERPROFILE%\.pi\agent\notify.json`：
 
-- 只改了扩展：`git pull` → pi 里 `/reload`。
-- 改了桥（`.py`）：`git pull` → `pwsh -File install.ps1`（或直接跑 `ensure-bridge.ps1` 前先杀掉旧进程）。
-- `pi list` 能看到它，`pi remove <路径>` 只注销扩展，不停后台桥。
+   ```json
+   { "telegram": { "token": "<bot token>", "chatId": "<你的 chat id>", "proxy": "http://127.0.0.1:7897" } }
+   ```
 
-## 换机器 / 两台机器
+   `proxy` 不需要就留 `""`。Token 是凭据，别提交。
+4. 重启 pi（或 `/reload`）。
+5. 验证：给 bot 发一条消息，手机应收到「已投递，等待回复…」然后是本轮回复；`~\.pi\agent\pi-telegram.log` 里能看到 `收到` → `投递` → `已注入` → `本轮结束`。
 
-**同一个 bot token 只能有一个进程在 `getUpdates`**，两边都开着会互抢（HTTP 409），消息随机落到旧机器上。所以换机器时顺序是：
+## 用法
 
-1. 旧机器先停桥：
+终端里 `/tg`：本窗口状态、是否 poller、在线会话列表、日志路径。
+
+Telegram 里：
+
+| 指令 | 作用 |
+|---|---|
+| 普通文字 | 投给当前目标会话 |
+| `/tg` | 状态 + 在线会话列表（带序号） |
+| `/tg use 2` | 固定目标为第 2 个会话 |
+| `/tg auto` | 目标回到"最近活跃" |
+| `/tg echo on\|off` | 终端里敲的轮次是否回推 |
+
+其他 `/` 开头的消息会被提示"请直接在终端里输入"，不会注入会话。
+
+## 多窗口怎么工作
+
+1. 每个 pi 窗口启动时写 `<sid>.alive`（含 pid、cwd、名字、忙闲），退出时删掉；崩溃留下的残留靠 pid 存活校验清掉。
+2. 启动时抢 `127.0.0.1` 上一个由 token 派生的端口 —— 抢到的窗口成为 **poller**，独占 Telegram 长轮询；抢不到的每 5 秒重试一次，等 poller 退出就接任。
+3. poller 收到消息后按"固定的目标 / 最近活跃"选一个窗口，写 `<sid>.req`；目标窗口读完即删（= 投递成功），再 `pi.sendUserMessage()`。
+4. 目标窗口这一轮结束时写 `<sid>.settled`（含该轮助手文本），poller 读出来分片回推。
+5. 多个窗口同时在线时，回推文本前面带 `[项目名]` 标签。
+
+## 故障排查
+
+| 手机上的反馈 | 含义 / 怎么办 |
+|---|---|
+| 已投递，等待回复… 然后没有下文 | 目标窗口的 pi 卡在这一轮；超过 15 分钟会明确报超时 |
+| pi 正在忙，这条已排队 | 目标窗口在跑，消息按 `followUp` 排在这一轮之后 |
+| 45 秒目标窗口没有取走请求 | 目标窗口的 pi 已经不在跑了，或刚装好扩展没 `/reload`；`/tg` 看在线列表 |
+| 找不到正在运行的 pi 会话 | 没有窗口在跑，或 `notify.json` 没配好（看日志） |
+| 注入失败：… | `sendUserMessage` 报错，原因在日志里 |
+
+日志里 `getUpdates 失败（409）` 表示**同一个 bot 有第二个进程在长轮询**：要么另一个窗口的旧版扩展还在（删掉旧副本后 `/reload`），要么另一台机器上也开着桥，同时只能有一边。
+
+## 自检
+
+```powershell
+node test/protocol.cjs   # 选目标、文件握手、分片、/tg、退出耗时
+node test/guards.cjs     # 陈旧积压、非 owner chat、缺配置
+```
+
+两个脚本会建沙箱目录（复制 `notify.json` / `auth.json` / `models.json` / `settings.json`），起一个假 Telegram 并让扩展指过去，**不接触真实 Telegram，也不调模型**。要求本机已经配好 `notify.json`（脚本要从里面读 chatId）。
+
+## 从旧版本迁移
+
+旧版本有两种形态，升级时都要清掉，否则同一个 bot 会被两个进程长轮询（409、消息随机丢失）：
+
+1. 删掉扩展副本 `%USERPROFILE%\.pi\agent\extensions\telegram-bridge.ts`（如果你之前手拷过）。
+2. 删掉旧的 `pi-telegram-tui-bridge.ts` 副本（如果有）。
+3. 停掉 Python 侧车并取消计划任务（旧版用 `pythonw telegram-tui-bridge.py` + `ensure-bridge.ps1`）：
+
    ```powershell
    Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*telegram-tui-bridge.py*' } |
        ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+   Get-ScheduledTask | Where-Object { $_.TaskName -like '*telegram*' } | Disable-ScheduledTask
    ```
-   如果挂了计划任务，一并 `Disable-ScheduledTask`。
-2. 新机器按上面七步装。
-3. `notify.json` 不在仓库里（含 token），要么从旧机器复制，要么手填。
 
-状态不进仓库：日志、`offset`、pid 都在新机器的 `~\.pi\agent\` 下重新生成。`offset` 不带走也没关系，Telegram 会重放最多 24 小时内未确认的消息。
+4. `pi remove <旧包路径>`（如果装过），然后 `pi install .` + `/reload`。
 
-## 使用限制（脚本里是硬编码）
+## 换机器
 
-- pi 窗口必须开着；关了会回「找不到正在开着的 pi TUI 会话」。
-- 一轮最多等 15 分钟（`TURN_TIMEOUT`）；超时把已有文本发回并标注超时。
-- 输入超过 4000 字截断；回答按 3900 字分条发送。
-- 只认文字消息。
-- 一轮只取最后的 assistant 文本；只跑工具没写字会回「没有可发送的助手文本」。
-- 不能中途插话 / 打断，也看不到工具调用和 diff。
-- 同时开多个 pi 窗口时投给**最近有活动**的那个（`.alive` 在每轮结束时刷新）。
-
-## 握手协议（`%TEMP%\pi-telegram-tui-bridge\`）
-
-| 文件 | 谁写 | 含义 |
-|---|---|---|
-| `<sid>.req` | 桥 | 原子写入的投递请求 `{sid,text,mode,ts}`，`mode` = `auto` / `steer` / `followUp` |
-| `<sid>.alive` | 扩展 | 该会话是 TUI 且扩展已加载 |
-| `<sid>.settled` | 扩展 | 一轮结束（`aborted` 标记是否被打断） |
-| `current.json` | 扩展 | 最近活跃的 TUI 会话元数据 |
-
-## 已知坑
-
-- **会话 jsonl 是收到第一条用户消息才创建的**。新会话刚开、你还没敲字时文件不存在——早期版本会把这种情况误判成「扩展没加载」并完全不投递，现已修（`iter_jsonl_from` 容忍文件缺失，投递前不再检查 `isfile`）。
-- **旧的无头桥 `telegram-bridge.py` 必须停掉**：同一个 bot 两个 `getUpdates` 会 409 冲突，且消息会进只读的 `session-id=telegram-bridge` 会话。
-- 扩展/桥版本是**两份文件**（仓库里的源 + `~\.pi\agent\extensions\` 里的副本）。改了 `.ts` 要跑一次 `install.ps1`，否则 `~/.pi/agent/extensions` 里那份旧代码继续生效。
-- pi 异常退出不会跑 `clearPresence`，`.alive` 会残留；此时现象是「扩展没有取走请求文件」而不是「找不到会话」。
+新机器按「安装」四步走。同一时刻**只能有一台机器**在跑桥，旧机器上把 pi 关掉（或删掉扩展）再切。
