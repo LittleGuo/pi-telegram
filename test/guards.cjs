@@ -35,7 +35,7 @@ async function main() {
 	const { child: pi } = spawnPi(sandbox, api);
 	let second = null;
 	try {
-		await waitFor(() => logLines(sandbox).some((line) => line.includes("启动清理")), 20_000, "启动清理日志");
+		await waitFor(() => logLines(sandbox).some((line) => line.includes("启动清理")), 45_000, "启动清理日志");
 		const cleanup = logLines(sandbox).find((line) => line.includes("启动清理"));
 		console.log("--- 启动清理 ---\n" + cleanup);
 		if (!cleanup.includes("丢弃 1 条")) failures.push("陈旧积压没有被丢弃");

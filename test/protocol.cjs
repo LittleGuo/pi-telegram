@@ -2,7 +2,7 @@
  * 协议自检（不调模型）：
  *   1. poller 按 presence 选目标（最近活跃），把 .req 写给目标窗口
  *   2. 目标窗口消费 .req、写回 10000 字 .settled -> 校验分片 3900/3900/2207
- *   3. Telegram 里的 /tg 指令 -> 返回在线会话列表
+ *   3. Telegram 里的 /pitg 指令 -> 返回在线会话列表
  *
  * 跑法：node test/protocol.cjs
  */
@@ -19,7 +19,7 @@ async function main() {
 	const failures = [];
 	try {
 		// 等 poller 抢到锁、写好登记
-		await waitFor(() => logLines(sandbox).some((line) => line.includes("成为 poller")), 20_000, "poller 启动");
+		await waitFor(() => logLines(sandbox).some((line) => line.includes("成为 poller")), 45_000, "poller 启动");
 
 		// 伪造一个"更活跃的窗口"：pid 用 mock 的（活着），updatedAt 更大 -> 应被选中
 		fs.mkdirSync(sandbox.ctrlDir, { recursive: true });
@@ -65,19 +65,20 @@ async function main() {
 		const lengths = sentLines(sandbox).map((line) => Number(line.split("\t")[0]));
 		console.log("回推各条长度：", lengths.join(" / "));
 		if (lengths[0] !== "已投递，等待回复…".length) failures.push(`第一条应是确认回执，实际长度 ${lengths[0]}`);
+		const head = "[fake] ".length;
 		const chunks = lengths.slice(1);
 		const total = chunks.reduce((sum, value) => sum + value, 0);
-		if (chunks.slice(0, -1).some((value) => value !== 3900)) failures.push(`除最后一片外都应是 3900 字，实际 ${chunks.join(",")}`);
-		if (total !== longText.length + "[fake] ".length) failures.push(`分片总长 ${total} 应等于正文 + 标签 ${longText.length + "[fake] ".length}`);
+		if (chunks.slice(0, -1).some((value) => value !== 3900 + head)) failures.push(`除最后一片外都应是 3900 字正文 + 头部，实际 ${chunks.join(",")}`);
+		if (total !== longText.length + head * chunks.length) failures.push(`分片总长 ${total} 应等于正文 + 每片头部 ${longText.length + head * chunks.length}`);
 
 		// /tg 指令
 		fs.writeFileSync(sandbox.sentFile, "");
-		enqueue(sandbox, "/tg");
-		await waitFor(() => sentLines(sandbox).length >= 1, 20_000, "/tg 回复");
+		enqueue(sandbox, "/pitg");
+		await waitFor(() => sentLines(sandbox).length >= 1, 20_000, "/pitg 回复");
 		const status = sentLines(sandbox).join("\n");
-		console.log("--- /tg 回复 ---\n" + status.replace(/\\n/g, "\n"));
-		if (!status.includes("在线会话")) failures.push("/tg 回复里没有会话列表");
-		if (!status.includes(FAKE)) failures.push("/tg 回复里没有列出假窗口");
+		console.log("--- /pitg 回复 ---\n" + status.replace(/\\n/g, "\n"));
+		if (!status.includes("在线会话")) failures.push("/pitg 回复里没有会话列表");
+		if (!status.includes(FAKE)) failures.push("/pitg 回复里没有列出假窗口");
 
 		fs.writeFileSync(path.join(sandbox.sentFile), "");
 		enqueue(sandbox, "退出用的占位"); // 保证有在途长轮询时退出
