@@ -3,7 +3,7 @@
 用 Telegram 跟**正在开着的 pi 会话**双向对话。一个扩展文件，没有 Python、没有后台常驻进程、没有计划任务。
 
 - **入站**：Telegram 里发的文字投进目标 pi 会话（等同你在键盘上敲，走 `pi.sendUserMessage()`）。
-- **出站**：这一轮结束（`agent_settled`）后，把该轮助手文本按 3900 字符分片回推；在终端里自己敲的轮次也会回推（`/tg echo off` 可关）。
+- **出站**：这一轮结束（`agent_settled`）后，把该轮助手文本按 3900 字符分片回推；在终端里自己敲的轮次也会回推（`/pitg echo off` 可关）。
 - **多窗口**：机器上开多个 pi，只有**一个**窗口轮询 Telegram，其余是 standby；poller 关掉后 standby 自动接任。
 
 ## 目标 / 非目标 / 验收标准
@@ -20,6 +20,7 @@
 | 2 | 分片：10000 字回推切成 3900 / 3900 / 2200（每片带头部） | `node test/protocol.cjs` |
 | 2b | 回推头部：有 name 用 name，没有用 session id 后四位 | `node test/routing.cjs` |
 | 2c | 回复某条消息 → 投给它头部那个会话；头部不存在 → 报错不乱投；不回复 → 投给最近通讯的 | `node test/routing.cjs`、真实链路实测 |
+| 2d | `/pitg off` 后不再投递（仅回执），`/pitg on` 恢复 | `node test/routing.cjs` |
 | 3 | 多实例：只有一个 poller，standby 只记一行日志 | `node test/protocol.cjs`、手工双开 |
 | 4 | poller 退出后 standby ≤5 秒接任 | 手工双开 + `SIGKILL` poller |
 | 5 | 退出不拖慢 pi：有在途长轮询时 <100ms 退出 | 实测 18–82ms；`test/protocol.cjs` 断言 <500ms |
@@ -30,7 +31,7 @@
 
 | 文件 | 作用 |
 |---|---|
-| `pi-telegram.ts` | 全部逻辑：轮询、单实例选举、会话登记、文件握手、分片回推、`/tg` 指令 |
+| `pi-telegram.ts` | 全部逻辑：轮询、单实例选举、会话登记、文件握手、分片回推、`/pitg` 指令 |
 | `package.json` | pi 包声明，`pi.extensions` 指向 `pi-telegram.ts`，装了就从这个目录加载（不复制副本） |
 | `notify.example.json` | 配置样板：token / chatId / proxy |
 | `test/` | 自检脚本（假 Telegram + 隔离目录，不碰真 Telegram、不调模型） |
@@ -63,7 +64,7 @@
 
 ## 用法
 
-终端里 `/tg`：本窗口状态、是否 poller、在线会话列表、日志路径。
+终端里 `/pitg`：本窗口状态、开关、poller 归属、在线会话列表、日志路径。
 
 Telegram 里：
 
@@ -71,10 +72,13 @@ Telegram 里：
 |---|---|
 | 普通文字 | 投给目标会话（见下面的路由规则） |
 | 回复某条回推消息 | 投给这条消息头部对应的会话 |
-| `/tg` | 状态 + 在线会话列表（头部 + sid + 忙闲） |
-| `/tg use 2` | 固定目标为第 2 个会话 |
-| `/tg auto` | 目标回到"最近活跃" |
-| `/tg echo on\|off` | 终端里敲的轮次是否回推 |
+| `/pitg` | 状态 + 在线会话列表（头部 + sid + 忙闲） |
+| `/pitg on` / `/pitg off` | 开启 / 关闭桥（见下） |
+| `/pitg use 2` | 固定目标为第 2 个会话 |
+| `/pitg auto` | 目标回到"最近通讯 / 最近活跃" |
+| `/pitg echo on\|off` | 终端里敲的轮次是否回推 |
+
+`/pitg off` 的含义：**不投递、不回推、不花钱**，但**仍保持长轮询**——否则你在手机上就再也开不回来了。关闭期间发消息会收到"桥已关闭，这条没有投递"，发 `/pitg on` 立刻恢复。终端里 `/pitg` 也能看到当前开关状态，开关存在 `~/.pi/agent/pi-telegram-state.json`，所有窗口共用。
 
 其他 `/` 开头的消息会被提示"请直接在终端里输入"，不会注入会话。
 
@@ -92,7 +96,7 @@ Telegram 里：
 发消息的路由优先级：
 
 1. **你点了「回复」** → 投给被回复消息头部对应的会话。头部找不到在线会话（关了 / 改名了）时**明确报错、不乱投**，避免消息发进错误的窗口。
-2. 没点回复、且设过 `/tg use N` → 投给那个固定会话。
+2. 没点回复、且设过 `/pitg use N` → 投给那个固定会话。
 3. 没点回复 → 投给**最近一个跟 Telegram 通讯过的会话**（上次投递或回推的那个）。
 4. 一个都没通讯过（刚开机）→ 投给最近活跃的窗口。
 
@@ -112,9 +116,10 @@ Telegram 里：
 |---|---|
 | 已投递，等待回复… 然后没有下文 | 目标窗口的 pi 卡在这一轮；超过 15 分钟会明确报超时 |
 | pi 正在忙，这条已排队 | 目标窗口在跑，消息按 `followUp` 排在这一轮之后 |
-| 45 秒目标窗口没有取走请求 | 目标窗口的 pi 已经不在跑了，或刚装好扩展没 `/reload`；`/tg` 看在线列表 |
+| 45 秒目标窗口没有取走请求 | 目标窗口的 pi 已经不在跑了，或刚装好扩展没 `/reload`；`/pitg` 看在线列表 |
 | 找不到正在运行的 pi 会话 | 没有窗口在跑，或 `notify.json` 没配好（看日志） |
 | 找不到会话 [xxx] | 你回复的那条消息属于一个已经关闭（或改名）的窗口；直发会走最近通讯的那个 |
+| 桥已关闭，这条没有投递 | 之前发过 `/pitg off`；发 `/pitg on` 恢复 |
 | 注入失败：… | `sendUserMessage` 报错，原因在日志里 |
 
 日志里 `getUpdates 失败（409）` 表示**同一个 bot 有第二个进程在长轮询**：要么另一个窗口的旧版扩展还在（删掉旧副本后 `/reload`），要么另一台机器上也开着桥，同时只能有一边。
@@ -122,8 +127,8 @@ Telegram 里：
 ## 自检
 
 ```powershell
-node test/protocol.cjs   # 选目标、文件握手、分片、/tg、退出耗时
-node test/routing.cjs    # 头部格式、回复路由、最近通讯、头部失效报错
+node test/protocol.cjs   # 选目标、文件握手、分片、/pitg、退出耗时
+node test/routing.cjs    # 头部格式、回复路由、最近通讯、头部失效报错、/pitg on|off
 node test/guards.cjs     # 陈旧积压、非 owner chat、缺配置
 ```
 
