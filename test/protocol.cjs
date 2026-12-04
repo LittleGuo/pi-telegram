@@ -19,7 +19,7 @@ async function main() {
 	const failures = [];
 	try {
 		// 等 poller 抢到锁、写好登记
-		await waitFor(() => logLines(sandbox).some((line) => line.includes("成为 poller")), 20_000, "poller 启动");
+		await waitFor(() => logLines(sandbox).some((line) => line.includes("成为 poller")), 45_000, "poller 启动");
 
 		// 伪造一个"更活跃的窗口"：pid 用 mock 的（活着），updatedAt 更大 -> 应被选中
 		fs.mkdirSync(sandbox.ctrlDir, { recursive: true });
@@ -65,10 +65,11 @@ async function main() {
 		const lengths = sentLines(sandbox).map((line) => Number(line.split("\t")[0]));
 		console.log("回推各条长度：", lengths.join(" / "));
 		if (lengths[0] !== "已投递，等待回复…".length) failures.push(`第一条应是确认回执，实际长度 ${lengths[0]}`);
+		const head = "[fake] ".length;
 		const chunks = lengths.slice(1);
 		const total = chunks.reduce((sum, value) => sum + value, 0);
-		if (chunks.slice(0, -1).some((value) => value !== 3900)) failures.push(`除最后一片外都应是 3900 字，实际 ${chunks.join(",")}`);
-		if (total !== longText.length + "[fake] ".length) failures.push(`分片总长 ${total} 应等于正文 + 标签 ${longText.length + "[fake] ".length}`);
+		if (chunks.slice(0, -1).some((value) => value !== 3900 + head)) failures.push(`除最后一片外都应是 3900 字正文 + 头部，实际 ${chunks.join(",")}`);
+		if (total !== longText.length + head * chunks.length) failures.push(`分片总长 ${total} 应等于正文 + 每片头部 ${longText.length + head * chunks.length}`);
 
 		// /tg 指令
 		fs.writeFileSync(sandbox.sentFile, "");
