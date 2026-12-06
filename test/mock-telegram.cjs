@@ -13,6 +13,7 @@ const queueFile = process.env.MOCK_QUEUE;
 const sentFile = process.env.MOCK_SENT;
 if (!queueFile || !sentFile) throw new Error("需要 MOCK_QUEUE 与 MOCK_SENT");
 
+let nextMessageId = 1; // 跟真 Telegram 一样每发一条涨一个，测试靠它认消息
 const server = http.createServer((request, response) => {
 	let body = "";
 	request.on("data", (chunk) => (body += chunk));
@@ -35,7 +36,7 @@ const server = http.createServer((request, response) => {
 		if (method === "sendMessage") {
 			const text = params.get("text") || "";
 			fs.appendFileSync(sentFile, `${text.length}\t${text.replace(/\n/g, "\\n")}\n`);
-			return reply({ ok: true, result: { message_id: 1 } });
+			return reply({ ok: true, result: { message_id: nextMessageId++ } });
 		}
 		reply({ ok: false, error_code: 404, description: "Not Found" });
 	});

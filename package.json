@@ -10,6 +10,7 @@
   "type": "module",
   "files": [
     "pi-telegram.ts",
+    "settings.ts",
     "notify.example.json"
   ],
   "pi": {
